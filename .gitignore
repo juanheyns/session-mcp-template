@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+build/
+dist/
+
+# Never commit a session, a browser profile or a capture: they hold your login.
+session.json
+profiles/
+captures/
+*.jsonl

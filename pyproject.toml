@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "myservice"
+version = "0.1.0"
+description = "Read your own MyService data from the terminal or an MCP client, through your own browser login."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+dependencies = [
+  # The login, the silent refresh, capture and the daemon drive a real browser.
+  "playwright>=1.50,<2",
+  # The MCP server.
+  "mcp>=1.2,<2",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.scripts]
+myservice = "myservice.core.cli:main"
+myservice-mcp = "myservice.core.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["browser: drives a real browser against the demo site (slower)"]
