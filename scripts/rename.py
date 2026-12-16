@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Rename the template from `myservice` to your tool's name, in one step.
 
-    python scripts/rename.py zoom-notes "Zoom Notes"
+    python scripts/rename.py fernhill "Fernhill Tickets"
 
-- the command:       myservice      -> zoom-notes   (and myservice-mcp -> zoom-notes-mcp)
-- the package:       src/myservice  -> src/zoom_notes
-- the env prefix:    MYSERVICE_     -> ZOOM_NOTES_
-- the title:         Demo Notes     -> Zoom Notes   (settings.TITLE, if you give one)
+- the command:       myservice      -> fernhill     (and myservice-mcp -> fernhill-mcp)
+- the package:       src/myservice  -> src/fernhill
+- the env prefix:    MYSERVICE_     -> FERNHILL_
+- the title:         Demo Notes     -> Fernhill Tickets   (settings.TITLE, if you give one)
 
 Then reinstall, so the old commands go away:  pip uninstall -y myservice && pip install -e '.[test]'
 """
@@ -45,7 +45,7 @@ def main():
         sys.exit(__doc__)
     name = sys.argv[1].strip().lower()
     if not re.fullmatch(r"[a-z][a-z0-9-]{1,40}", name) or name.endswith("-") or "--" in name:
-        sys.exit("The name is lowercase letters, digits and single hyphens, starting with a letter: e.g. zoom-notes")
+        sys.exit("The name is lowercase letters, digits and single hyphens, starting with a letter: e.g. fernhill-tickets")
     if name == OLD:
         sys.exit("That is the template's own name.")
     src = ROOT / "src" / OLD

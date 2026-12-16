@@ -43,13 +43,13 @@ Other MCP clients start the same command over stdio.
 
 Open the fork in your coding agent and say:
 
-> Make this template mine. It is for **Zoom meeting notes** at **https://zoom.us**. I want to list, search and read my notes and their transcripts.
+> Make this template mine. It is for my **Fernhill** help desk at **https://support.fernhill.example**. I want to list, search and read my tickets and their comments.
 
 The agent follows `AGENTS.md` and the `make-it-yours` skill in `.claude/skills/`. It asks you to sign in and to use the site for a minute while it records, then it writes the code. The steps are:
 
-1. `python scripts/rename.py zoom-notes "Zoom Notes"`, then reinstall. The command, package and environment variables get your tool's name.
-2. Set `BASE_URL` in `settings.py`, then `zoom-notes login`.
-3. `zoom-notes capture`: you use the site, and the agent reads the list of endpoints it saw.
+1. `python scripts/rename.py fernhill "Fernhill Tickets"`, then reinstall. The command, package and environment variables get your tool's name.
+2. Set `BASE_URL` in `settings.py`, then `fernhill login`.
+3. `fernhill capture`: you use the site, and the agent reads the list of endpoints it saw.
 4. The agent fills in the rest of `settings.py` (how to tell you are signed in, and what extra the API needs besides cookies), writes `api.py` and `tools.py`, and tests them against your account.
 5. If saved cookies stop working within minutes, the agent switches `MODE` to `"daemon"`.
 
