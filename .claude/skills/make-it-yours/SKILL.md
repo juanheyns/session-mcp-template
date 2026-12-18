@@ -63,4 +63,5 @@ Run each tool with the user's account and show the user the output. Then expire 
 - If the user wants events pushed into Claude Code, show them `claude mcp add <name> -- "$PWD/.venv/bin/<name>-mcp" --claude-channel` and `claude --dangerously-load-development-channels server:<name>`. Tell them that channels are a research preview, and that event text comes from other people.
 - Run `pytest -q`.
 - Show the user how to add the MCP server: `claude mcp add <name> -- "$PWD/.venv/bin/<name>-mcp"`.
+- If the user has uv, offer to install the tool as a command (README, "Install it as a command with uv"): `uv tool install --editable .`, then `claude mcp add <name> -- ~/.local/bin/<name>-mcp`. Give MCP clients the full path, not a bare command name.
 - Before any commit, check `git status`: no `session.json`, no profile, no capture.
