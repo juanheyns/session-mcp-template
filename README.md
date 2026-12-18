@@ -57,6 +57,32 @@ The agent follows `AGENTS.md` and the `make-it-yours` skill in `.claude/skills/`
 
 You change `settings.py`, `api.py`, `tools.py` and, for events, `events.py`. The `core/` folder stays as it is.
 
+## Install it as a command with uv
+
+When your tool works, you can install it with [uv](https://docs.astral.sh/uv/) as a command of its own. Then you do not need the repository's `.venv` to use it:
+
+```sh
+# Editable: a change in the repository is live at once. Use this while you still change the code.
+uv tool install --editable .
+
+# Or a fixed copy from your fork. Update it with `uv tool upgrade myservice`.
+uv tool install git+https://github.com/<you>/<your-fork>
+```
+
+- `myservice` and `myservice-mcp` go into `~/.local/bin` (`uv tool dir --bin` shows the folder). Run `uv tool update-shell` once if that folder is not on your PATH.
+- Your logins stay where they are. The session and the browser profiles are in the state folder, not in the install.
+- With `--editable`, run the install again with `--reinstall` only when `pyproject.toml` changes (a new dependency or command).
+- Keep the repository's `.venv` for the tests: the tool install does not have pytest.
+
+Give the full path to MCP clients. They often start a server with a short PATH, and then a bare `myservice-mcp` is not found:
+
+```sh
+claude mcp add myservice -- ~/.local/bin/myservice-mcp
+claude mcp add myservice -- ~/.local/bin/myservice-mcp --claude-channel   # with events in Claude Code
+```
+
+`myservice daemon install` (macOS) starts the daemon with the Python of the install that runs it. Run it again after you change from the `.venv` to the tool install.
+
 ## How it works
 
 ```
