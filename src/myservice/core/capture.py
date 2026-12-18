@@ -6,6 +6,10 @@ from the service's host goes into a JSON Lines file, and the command ends with a
 the endpoints it saw, with ids replaced by {id}. An agent reads that list and the file to
 write api.py.
 
+For events (events.py) it also records what the site pushes: each WebSocket frame
+("WS <path>"), each Server-Sent Event ("SSE <path>") and each desktop notification the
+page shows ("NOTIFY <page>"). Records have a "kind": http, websocket, sse or notification.
+
 Secrets are masked before anything is written: cookies, authorization and token
 headers, and JSON fields whose names look like secrets. The response bodies are kept
 (cut at 20 kB each), and they are your own data: the file stays in the state folder,
@@ -19,6 +23,7 @@ import urllib.parse
 
 from playwright.sync_api import sync_playwright
 
+from . import bridge
 from . import settings
 from . import state
 from .login import launch
@@ -76,8 +81,15 @@ def summarize(records: list) -> list:
         key = endpoint_of(r["method"], r["url"])
         s = seen.setdefault(key, {"endpoint": key, "count": 0, "statuses": set(), "example": r["url"]})
         s["count"] += 1
-        s["statuses"].add(r["status"])
+        if r.get("status") is not None:
+            s["statuses"].add(r["status"])
     return [{**s, "statuses": sorted(s["statuses"])} for s in seen.values()]
+
+
+def mask_frame(payload):
+    if isinstance(payload, (bytes, bytearray)):
+        return f"<{len(payload)} bytes, binary>"
+    return mask_body(payload[:BODY_LIMIT])
 
 
 def run(account: dict, minutes: float = 10, headless: bool = False, on_page=None) -> tuple:
@@ -96,7 +108,7 @@ def run(account: dict, minutes: float = 10, headless: bool = False, on_page=None
             except Exception:
                 body = None
             records.append({
-                "time": time.time(), "method": req.method, "url": mask_url(resp.url), "status": resp.status,
+                "time": time.time(), "kind": "http", "method": req.method, "url": mask_url(resp.url), "status": resp.status,
                 "request_headers": mask_headers(req.headers),
                 "request_body": mask_body(req.post_data[:BODY_LIMIT]) if req.post_data else None,
                 "response_headers": mask_headers(resp.headers),
@@ -104,6 +116,29 @@ def run(account: dict, minutes: float = 10, headless: bool = False, on_page=None
             })
         except Exception:
             pass  # never let one odd response stop the recording
+
+    def push_record(kind, method, url, **fields):
+        records.append({"time": time.time(), "kind": kind, "method": method, "url": mask_url(url), "status": None,
+                        **fields})
+
+    def on_websocket(ws):
+        if host_of(ws.url) not in hosts:
+            return
+        ws.on("framereceived", lambda payload: push_record("websocket", "WS", ws.url, direction="received",
+                                                           frame=mask_frame(payload)))
+        ws.on("framesent", lambda payload: push_record("websocket", "WS", ws.url, direction="sent",
+                                                       frame=mask_frame(payload)))
+
+    def on_bridge(source, kind, name, payload):
+        try:
+            payload = payload if isinstance(payload, dict) else {"data": payload}
+            if kind == "sse" and host_of(payload.get("url", "")) in hosts:
+                push_record("sse", "SSE", payload["url"], event=payload.get("event"), id=payload.get("id"),
+                            data=mask_body(str(payload.get("data"))[:BODY_LIMIT]))
+            elif kind == "notification":
+                push_record("notification", "NOTIFY", payload.get("url") or "", notification=mask_json(payload))
+        except Exception:
+            pass
 
     state.ensure_dir()
     out_dir = state.captures_dir()
@@ -114,6 +149,11 @@ def run(account: dict, minutes: float = 10, headless: bool = False, on_page=None
         ctx = launch(p, state.profile_dir(account["label"]), account.get("channel", state.channel()), headless)
         try:
             ctx.on("response", on_response)
+            ctx.on("page", lambda page: page.on("websocket", on_websocket))
+            for open_page in ctx.pages:
+                open_page.on("websocket", on_websocket)
+            ctx.expose_binding(bridge.BINDING, on_bridge)
+            ctx.add_init_script(script=bridge.script(notification=True, sse=True))
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             page.goto(account["url"])
             if on_page:

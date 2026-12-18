@@ -13,8 +13,13 @@ Ops (one JSON line each way):
                                                -> {status, headers, body_b64}
   pause   {account}   close that browser and keep it closed (for an interactive login)
   resume  {account}
+  watch   {account, seconds?}                  keep the account's events page open for the push
+                                               sources (core/events.py) -> {push, page, until}
+  unwatch {account}
 
 A browser opens on first use and closes after <NAME>_IDLE seconds idle (default 300).
+While someone watches (or `config watch true`), the browser stays open with one more page,
+settings.EVENTS_PAGE: the push sources listen to it, and their events go into the event log.
 Run it with `myservice daemon run`, or under launchd with `myservice daemon install`.
 """
 import asyncio
@@ -22,15 +27,25 @@ import base64
 import json
 import os
 import signal
+import sys
+import time
 
 from playwright.async_api import async_playwright
 
+from . import bridge
+from . import events
 from . import settings
 from . import state
 from .login import LAUNCH_ARGS
-from .transport import host_of, login_hint
+from .transport import build_url, host_of, login_hint
 
 IDLE_SECONDS = float(state.env("IDLE", "300"))
+WATCH_TICK = 5.0     # how often the watch loop looks at the events pages
+WATCH_RETRY = 30.0   # how long to wait after an events page failed to open
+
+
+def log(msg):
+    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}", file=sys.stderr, flush=True)
 
 
 class Paused(Exception):
@@ -60,6 +75,8 @@ class Browser:
         self.paused = False
         self.lock = asyncio.Lock()
         self.last = 0.0
+        self.lease = 0.0  # loop time until which someone wants the events page open
+        self.watcher = Watcher(self)
 
     def account(self) -> dict:
         a = state.find_account(self.label)
@@ -97,6 +114,7 @@ class Browser:
         self.extra = extra if isinstance(extra, dict) else {}
 
     async def close(self):
+        await self.watcher.stop()
         if self.ctx is not None:
             try:
                 await self.ctx.close()
@@ -114,6 +132,128 @@ class Browser:
         return r.status, dict(r.headers), await r.body()
 
 
+class Watcher:
+    """One account's events page, where the push sources listen. Start and stop it under
+    the browser's lock."""
+
+    def __init__(self, browser: Browser):
+        self.b = browser
+        self.page = None
+        self.queue = None
+        self.tasks = set()
+        self.crashed = False
+        self.opened_at = 0.0
+        self.retry_at = 0.0
+        self.error = None
+
+    def running(self) -> bool:
+        return self.page is not None and not self.page.is_closed() and not self.crashed
+
+    def url(self, account) -> str:
+        path = getattr(settings, "EVENTS_PAGE", None)
+        return build_url(account["url"], path) if path else account["url"]
+
+    async def start(self, pw):
+        await self.stop()
+        account = self.b.account()
+        await self.b.open(pw)
+        sources = events.push_sources()
+        kinds = {s.kind for s in sources}
+        self.queue = asyncio.Queue()
+        self._spawn(self.consume())
+        page = self.page = await self.b.ctx.new_page()
+        self.crashed = False
+        page.on("crash", lambda *_: setattr(self, "crashed", True))
+        page.on("websocket", self.on_websocket)
+        page.on("response", self.on_response)
+        await page.expose_binding(bridge.BINDING, self.on_bridge)
+        await page.add_init_script(script=bridge.script("notification" in kinds, "sse" in kinds))
+        if getattr(settings, "EVENTS_JS", None):
+            await page.add_init_script(script=settings.EVENTS_JS)
+        url = self.url(account)
+        await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        if host_of(page.url) != account["host"]:
+            await self.b.sign_in(account)  # the session ended: renew it, then open the page again
+            await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            if host_of(page.url) != account["host"]:
+                await self.stop()
+                raise SessionExpired(f"The events page {url} went to {host_of(page.url)}: signed out, and the "
+                                     f"browser could not renew the session. {login_hint(account)}")
+        self.opened_at = asyncio.get_running_loop().time()
+        self.error = None
+        log(f"{self.b.label}: listening on {url} for {', '.join(s.name for s in sources)}")
+
+    async def stop(self):
+        for t in list(self.tasks):
+            t.cancel()
+        self.tasks.clear()
+        page, self.page = self.page, None
+        if page is not None and not page.is_closed():
+            try:
+                await page.close()
+            except Exception:
+                pass
+
+    def left_the_site(self) -> bool:
+        try:
+            return host_of(self.page.url) != self.b.account()["host"]
+        except Exception:
+            return True
+
+    def _spawn(self, coro):
+        task = asyncio.get_running_loop().create_task(coro)
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    def _put(self, source, payload):
+        if self.queue is not None:
+            self.queue.put_nowait((source, payload))
+
+    # What the page hears. Each handler only queues; consume() parses in order.
+    def on_bridge(self, caller, kind, name, payload):
+        try:  # only frames on the service's host: not an ad or another site's iframe
+            if host_of(caller["frame"].url) != self.b.account()["host"]:
+                return
+        except Exception:
+            return
+        url = payload.get("url", "") if isinstance(payload, dict) else ""
+        for s in events.push_sources():
+            if s.kind == kind and (kind != "emit" or s.name == name) and (kind != "sse" or s.matches(url)):
+                self._put(s, payload)
+
+    def on_websocket(self, ws):
+        for s in events.push_sources():
+            if s.kind == "websocket" and s.matches(ws.url):
+                ws.on("framereceived", lambda payload, s=s: self._put(s, payload))
+
+    def on_response(self, response):
+        sources = [s for s in events.push_sources() if s.kind == "response" and s.matches(response.url)]
+        if sources and "event-stream" not in (response.headers.get("content-type") or ""):
+            self._spawn(self.read_response(sources, response))
+
+    async def read_response(self, sources, response):
+        try:
+            text = await response.text()
+        except Exception:
+            return  # the page went away
+        try:
+            body = json.loads(text)
+        except ValueError:
+            body = text
+        for s in sources:
+            self._put(s, body)
+
+    async def consume(self):
+        while True:
+            source, payload = await self.queue.get()
+            try:
+                found = source.fn(payload)
+                if found:
+                    await asyncio.to_thread(events.append, self.b.label, source.name, found)
+            except Exception as e:  # noqa: BLE001 - one bad message must not stop the page
+                log(f"{self.b.label}: event source {source.name} failed: {type(e).__name__}: {e}")
+
+
 class Daemon:
     def __init__(self):
         self.pw = None
@@ -128,8 +268,12 @@ class Daemon:
         return "pong"
 
     async def op_status(self):
-        return {"accounts": {k: {"open": b.ctx is not None, "paused": b.paused} for k, b in self.browsers.items()},
-                "idle_seconds": IDLE_SECONDS}
+        now = asyncio.get_running_loop().time()
+        return {"accounts": {k: {"open": b.ctx is not None, "paused": b.paused, "watching": b.watcher.running(),
+                                 "watch_seconds_left": max(0, round(b.lease - now)), "watch_error": b.watcher.error}
+                             for k, b in self.browsers.items()},
+                "idle_seconds": IDLE_SECONDS, "watch_always": state.watch_always(),
+                "push_sources": [s.name for s in events.push_sources()]}
 
     async def op_request(self, account, method="GET", url="", json_body=None, headers=None, request_timeout=30):
         b = self.browser(account)
@@ -156,6 +300,64 @@ class Daemon:
             await b.close()
         return "paused"
 
+    async def op_watch(self, account, seconds=events.LEASE_SECONDS):
+        b = self.browser(account)
+        saved = b.account()
+        sources = events.push_sources()
+        if not sources:
+            return {"push": [], "page": None, "until": None}
+        loop = asyncio.get_running_loop()
+        b.lease = max(b.lease, loop.time() + min(float(seconds), 3600.0))
+        async with b.lock:
+            if not b.watcher.running():
+                await b.watcher.start(self.pw)
+            b.last = loop.time()
+        return {"push": [s.name for s in sources], "page": b.watcher.url(saved),
+                "until": time.time() + (b.lease - loop.time())}
+
+    async def op_unwatch(self, account):
+        b = self.browser(account)
+        b.lease = 0.0
+        if not state.watch_always():
+            async with b.lock:
+                await b.watcher.stop()
+        return "unwatched"
+
+    async def watch_loop(self):
+        """Keep each wanted events page open: start it, restart it when it closed, crashed
+        or left the site, reload it every EVENTS_RELOAD seconds; stop it when nobody wants it."""
+        while True:
+            await asyncio.sleep(WATCH_TICK)
+            if not events.push_sources():
+                continue
+            loop = asyncio.get_running_loop()
+            now = loop.time()
+            wanted = {a["label"] for a in state.accounts()} if state.watch_always() else set()
+            wanted |= {label for label, b in self.browsers.items() if b.lease > now}
+            for label in wanted | set(self.browsers):
+                b = self.browser(label)
+                w = b.watcher
+                if b.paused or b.lock.locked():
+                    continue
+                try:
+                    if label not in wanted:
+                        if w.page is not None:
+                            async with b.lock:
+                                await w.stop()
+                                b.last = now
+                        continue
+                    reload = getattr(settings, "EVENTS_RELOAD", None)
+                    stale = w.running() and (w.left_the_site() or (reload and now - w.opened_at > reload))
+                    if (not w.running() or stale) and now >= w.retry_at:
+                        async with b.lock:
+                            await w.start(self.pw)
+                            b.last = loop.time()
+                    elif w.running():
+                        b.last = now  # an open events page keeps the browser from going idle
+                except Exception as e:  # noqa: BLE001 - try again later
+                    w.error, w.retry_at = f"{type(e).__name__}: {e}", now + WATCH_RETRY
+                    log(f"{label}: events page failed, retry in {int(WATCH_RETRY)}s: {w.error}")
+
     async def op_resume(self, account):
         self.browser(account).paused = False
         return "resumed"
@@ -165,6 +367,8 @@ class Daemon:
             await asyncio.sleep(min(30.0, IDLE_SECONDS))
             now = asyncio.get_running_loop().time()
             for b in list(self.browsers.values()):
+                if b.watcher.running():
+                    continue
                 if b.ctx is not None and not b.lock.locked() and now - b.last > IDLE_SECONDS:
                     async with b.lock:
                         await b.close()
@@ -200,6 +404,7 @@ class Daemon:
 
 async def serve():
     daemon = Daemon()
+    events.load_sources()
     daemon.pw = await async_playwright().start()
     path = state.socket_path()
     state.ensure_dir()
@@ -216,10 +421,12 @@ async def serve():
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop.set)
     idle = asyncio.create_task(daemon.idle_loop())
+    watch = asyncio.create_task(daemon.watch_loop())
     print(f"{settings.NAME} daemon listening on {path}", flush=True)
     async with server:
         await stop.wait()
     idle.cancel()
+    watch.cancel()
     await daemon.shutdown()
     try:
         path.unlink()

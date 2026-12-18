@@ -14,9 +14,13 @@ sys.path.insert(0, str(DEMO))
 # Run the core against the demo site's settings, here and in every subprocess the tests start,
 # so the tests keep passing after you change src/myservice/settings.py, api.py and tools.py.
 os.environ["MYSERVICE_SETTINGS"] = "demo_settings"
+os.environ["MYSERVICE_EVENTS"] = "demo_events"
 os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, [str(DEMO), os.environ.get("PYTHONPATH")]))
 import server as demo_server  # noqa: E402
 import demo_tools  # noqa: E402,F401 - registers list_notes, get_note, create_note
+from myservice.core import events as _events  # noqa: E402
+
+_events.load_sources()  # the demo's event sources, from MYSERVICE_EVENTS
 
 # The browser for the browser tests: installed Chrome by default; TEST_CHANNEL="" uses Playwright's Chromium.
 CHANNEL = os.environ.get("TEST_CHANNEL", "chrome")
@@ -44,7 +48,8 @@ def home(monkeypatch):
     monkeypatch.setenv("MYSERVICE_HOME", d)
     monkeypatch.setenv("MYSERVICE_SOCK", os.path.join(d, "d.sock"))
     monkeypatch.setenv("MYSERVICE_CHANNEL", CHANNEL)
-    for key in ("MYSERVICE_WRITES", "MYSERVICE_SILENT_REFRESH", "MYSERVICE_MODE"):
+    for key in ("MYSERVICE_WRITES", "MYSERVICE_SILENT_REFRESH", "MYSERVICE_MODE", "MYSERVICE_WATCH",
+                "MYSERVICE_CLAUDE_CHANNEL"):
         monkeypatch.delenv(key, raising=False)
     demo_server.STORE.__init__()  # each test starts with the demo's three notes and no sessions
     return pathlib.Path(d)

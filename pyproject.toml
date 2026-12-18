@@ -13,7 +13,7 @@ dependencies = [
   # The login, the silent refresh, capture and the daemon drive a real browser.
   "playwright>=1.50,<2",
   # The MCP server.
-  "mcp>=1.2,<2",
+  "mcp>=1.10,<2",
 ]
 
 [project.optional-dependencies]

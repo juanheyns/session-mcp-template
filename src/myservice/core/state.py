@@ -93,6 +93,8 @@ DEFAULTS = {
     "writes": False,           # tools marked write=True exist only when this is true
     "silent_refresh": True,    # renew an expired session headless from the saved profile
     "channel": "chrome",       # the browser: "chrome" (installed Chrome), "msedge", or "" for Playwright's Chromium
+    "watch": False,            # daemon mode: keep every account's events page open, even when nobody watches
+    "claude_channel": False,   # the MCP server pushes new events into Claude Code as a channel (research preview)
 }
 
 
@@ -123,6 +125,14 @@ def writes_enabled() -> bool:
 
 def silent_refresh_enabled() -> bool:
     return _flag("silent_refresh")
+
+
+def watch_always() -> bool:
+    return _flag("watch")
+
+
+def claude_channel_enabled() -> bool:
+    return _flag("claude_channel")
 
 
 def channel() -> str:
@@ -159,6 +169,15 @@ def _atomic_write(path: pathlib.Path, data):
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as fh:
         fh.write(json.dumps(data, indent=2) + "\n")
+    os.replace(tmp, path)
+
+
+def _atomic_lines(path: pathlib.Path, rows: list):
+    """Replace a JSON Lines file, user-only."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write("".join(json.dumps(r, default=str) + "\n" for r in rows))
     os.replace(tmp, path)
 
 

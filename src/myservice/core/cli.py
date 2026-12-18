@@ -1,4 +1,4 @@
-"""The command line: login, logout, capture, config, daemon, and one command per tool."""
+"""The command line: login, logout, capture, config, daemon, watch, and one command per tool."""
 import argparse
 import inspect
 import json
@@ -6,6 +6,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import time
 import types
 import typing
 from xml.sax.saxutils import escape
@@ -14,8 +15,9 @@ from . import settings
 from . import builtin as _builtin  # noqa: F401 - registers whoami and list_accounts (first, so they list first)
 from .. import tools as _service_tools  # noqa: F401 - registers the service's tools
 from . import state
+from . import events
 from .registry import TOOLS, first_line
-from .transport import ServiceError
+from .transport import AuthExpired, ServiceError, transport_for
 
 PACKAGE = __name__.split(".")[0]
 
@@ -89,7 +91,77 @@ def cmd_capture(args):
     path, summary = capture.run(a, minutes=args.minutes)
     print(f"\nSaved {sum(s['count'] for s in summary)} responses to {path}\n")
     for s in sorted(summary, key=lambda s: s["endpoint"]):
-        print(f"{s['count']:>4}  {s['endpoint']}   (HTTP {', '.join(map(str, s['statuses']))})")
+        status = f"(HTTP {', '.join(map(str, s['statuses']))})" if any(s["statuses"]) else ""
+        print(f"{s['count']:>4}  {s['endpoint']}   {status}".rstrip())
+
+
+def _run_hook(command: str, ev: dict):
+    """Run the user's command for one event: the event as JSON on stdin, its main fields in the environment."""
+    env = {**os.environ}
+    for key in ("seq", "source", "id", "type", "title", "account"):
+        if ev.get(key) is not None:
+            env[f"{state.ENV}_EVENT_{key.upper()}"] = str(ev[key])
+    r = subprocess.run(command, shell=True, input=json.dumps(ev, default=str), text=True, env=env)
+    if r.returncode != 0:
+        print(f"warning: --exec exited {r.returncode} for event {ev.get('seq')}", file=sys.stderr)
+
+
+def cmd_watch(args):
+    sources = events.load_sources()
+    if not sources:
+        raise UsageError("This tool has no event sources. Add them to events.py (see core/events.py).")
+    for name in args.source or []:
+        if name not in sources:
+            raise UsageError(f"No event source {name!r}. Sources: {', '.join(sources)}.")
+    only = args.source or None
+    t = transport_for(args.account)
+    label = t.account["label"]
+    if events.push_note():
+        print(f"note: {events.push_note()}", file=sys.stderr)
+
+    def handle(ev):
+        print(json.dumps(ev, default=str), flush=True)
+        if args.exec:
+            _run_hook(args.exec, ev)
+        if args.resume:
+            events.save_reader_position(label, args.resume, ev["seq"])
+
+    if args.resume and events.reader_position(label, args.resume) is not None:
+        after = events.reader_position(label, args.resume)
+    elif args.after is not None:
+        after = args.after
+    elif args.all:
+        after = 0
+    else:
+        after = events.last_seq(label)
+    if args.resume and events.reader_position(label, args.resume) is None:
+        events.save_reader_position(label, args.resume, after)  # a new reader: its place starts here
+
+    count = 0
+    if args.all or args.after is not None or args.resume:
+        for ev in events.read(label, after, only):  # what is in the log already, initial events too
+            handle(ev)
+            after, count = ev["seq"], count + 1
+            if args.count and count >= args.count:
+                return
+    names = ", ".join(s.name for s in sources.values() if not only or s.name in only)
+    print(f"Watching {label} ({names}). Ctrl-C ends it.", file=sys.stderr)
+    deadline = time.monotonic() + args.timeout if args.timeout else None
+    while deadline is None or time.monotonic() < deadline:
+        wait = 60.0 if deadline is None else min(60.0, deadline - time.monotonic())
+        try:
+            found = events.wait(t, after, wait, only, on_error=lambda e: print(f"warning: {e}", file=sys.stderr))
+        except AuthExpired:
+            raise
+        except ServiceError as e:  # the daemon restarts, the network drops: try again
+            print(f"warning: {e} Trying again in 10 s.", file=sys.stderr)
+            time.sleep(10)
+            continue
+        for ev in found:
+            handle(ev)
+            after, count = ev["seq"], count + 1
+            if args.count and count >= args.count:
+                return
 
 
 def _parse_value(raw: str):
@@ -189,7 +261,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--minutes", type=float, default=10, help="stop after this long (default 10)")
     s.set_defaults(func=cmd_capture)
 
-    s = sub.add_parser("config", help="show or change a setting: default_account, writes, silent_refresh, channel")
+    s = sub.add_parser("config", help=f"show or change a setting: {', '.join(state.DEFAULTS)}")
     s.add_argument("key", nargs="?")
     s.add_argument("value", nargs="?")
     s.set_defaults(func=cmd_config)
@@ -198,7 +270,27 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("action", choices=["run", "status", "install", "uninstall"])
     s.set_defaults(func=cmd_daemon)
 
+    if events.load_sources():
+        s = sub.add_parser("watch", help="print new events as JSON lines, and run a command for each",
+                           description="Print each new event (alert, notification, change) as one JSON line. "
+                                       "Poll sources run in this process; push sources run in the daemon.")
+        s.add_argument("--account")
+        s.add_argument("--source", action="append", help="only this source (repeat for more)")
+        s.add_argument("--exec", metavar="COMMAND",
+                       help=f"run COMMAND for each event, with the event as JSON on stdin and "
+                            f"{state.ENV}_EVENT_SEQ, _SOURCE, _ID, _TYPE, _TITLE, _ACCOUNT set")
+        start = s.add_mutually_exclusive_group()
+        start.add_argument("--all", action="store_true", help="start with every event in the log")
+        start.add_argument("--after", type=int, metavar="SEQ", help="start after this event's seq")
+        start.add_argument("--resume", metavar="NAME",
+                           help="keep this reader's place: start where the last run with this NAME stopped")
+        s.add_argument("--count", type=int, help="stop after this many events")
+        s.add_argument("--timeout", type=float, help="stop after this many seconds")
+        s.set_defaults(func=cmd_watch)
+
     for name, fn in TOOLS.items():
+        if getattr(fn, "events", False) and not events.load_sources():
+            continue
         add_tool_command(sub, name, fn)
     return p
 

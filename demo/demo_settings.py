@@ -56,10 +56,33 @@ def signed_out(status: int, headers: dict) -> bool:
 # Which responses `capture` records, by host. None means the host of the account's URL.
 CAPTURE_HOSTS = None
 
+# -- events (see events.py) ---------------------------------------------------------------
+# The page the daemon keeps open for push sources, while someone watches: one that opens
+# the site's live channel (WebSocket, Server-Sent Events, long-poll) or shows its
+# notifications. A path on the account's host; None means the account's URL.
+EVENTS_PAGE = "/live"
+
+# JavaScript that runs on the events page before the site's own scripts, for an "emit"
+# source: watch what you need (the unread badge, the title) and call
+# window.__sessionEmit("<source name>", payload). None when you need no hook.
+EVENTS_JS = """
+addEventListener("DOMContentLoaded", () => {
+  const badge = document.getElementById("unread");
+  if (!badge) return;
+  new MutationObserver(() => window.__sessionEmit("unread", {count: Number(badge.textContent)}))
+    .observe(badge, {childList: true, characterData: true, subtree: true});
+});
+"""
+
+# Reload the events page every this many seconds, for sites whose live channel stops
+# without an error. None: only when the page closes, crashes or leaves the site.
+EVENTS_RELOAD = None
+
 # Shown to the MCP client: what the tools are for, and what they can and cannot do.
 INSTRUCTIONS = (
     f"Read your own {TITLE} data live, through your own browser login. "
     "Call whoami first to check the session. list_notes and search_notes find note ids; "
-    "get_note returns one note in full. Tools are read-only unless writes are turned on. "
+    "get_note returns one note in full. list_events shows recent alerts, and wait_for_events waits "
+    "for new ones. Tools are read-only unless writes are turned on. "
     "If a tool says the session expired, the user has to run `myservice login`."
 )

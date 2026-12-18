@@ -33,7 +33,7 @@ def rewrite(text: str, name: str, package: str, env: str, camel: str) -> str:
     # The package where Python sees it: imports, `-m`, dotted paths, the src folder.
     text = re.sub(rf"\b(from|import)\s+{OLD}\b", rf"\1 {package}", text)
     text = re.sub(rf"-m\s+{OLD}\b", f"-m {package}", text)
-    text = re.sub(rf"\b{OLD}(?=\.(core|settings|api|tools|__main__)\b)", package, text)
+    text = re.sub(rf"\b{OLD}(?=\.(core|settings|api|tools|events|__main__)\b)", package, text)
     text = re.sub(rf"\bsrc/{OLD}\b", f"src/{package}", text)
     text = re.sub(rf'(=\s*"){OLD}(\.core\.)', rf"\g<1>{package}\2", text)
     # Everything else is the command or the project name.
